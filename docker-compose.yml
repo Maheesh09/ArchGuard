@@ -1,20 +1,42 @@
 # Credentials come from .env (see .env.example). The defaults below are for
 # local development only.
+# Image versions are pinned on purpose. Bump them manually (or via Dependabot)
+# so every machine runs the same versions.
 services:
   rabbitmq:
-    image: rabbitmq:3-management
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq                 # RabbitMQ stores data per node name; a fixed hostname keeps it after recreate
     ports:
       - "${RABBITMQ_PORT:-5672}:5672"   # AMQP protocol port for Spring Boot
       - "15672:15672"                   # RabbitMQ Web Management UI
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    volumes:
+      - archguard-rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
   postgres:
-    image: postgres:15
+    image: postgres:15.19
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-archguard}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+    volumes:
+      - archguard-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # $$ makes the variable resolve inside the container, not on your machine
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-archguard}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  archguard-pgdata:
+  archguard-rabbitmq-data:

@@ -24,6 +24,10 @@ public class AnalysisJob {
     @Column(length = MAX_ERROR_LENGTH)
     private String errorMessage;
 
+    @Enumerated(EnumType.STRING)
+    @Column(length = 64)
+    private FailureCode failureCode;
+
     private Integer filesAnalyzed;
     private Integer filesSkipped;
 
@@ -53,6 +57,7 @@ public class AnalysisJob {
         errorMessage = null;
         filesAnalyzed = null;
         filesSkipped = null;
+        this.failureCode = null;
     }
 
     public void markCompleted(int filesAnalyzed, int filesSkipped) {
@@ -61,8 +66,9 @@ public class AnalysisJob {
         this.filesSkipped = filesSkipped;
     }
 
-    public void markFailed(String errorMessage) {
+    public void markFailed(FailureCode failureCode, String errorMessage) {
         status = JobStatus.FAILED;
+        this.failureCode = failureCode == null ? FailureCode.INTERNAL_ERROR : failureCode;
         String message = errorMessage == null || errorMessage.isBlank() ? "Unknown error" : errorMessage;
         this.errorMessage = message.length() <= MAX_ERROR_LENGTH ? message : message.substring(0, MAX_ERROR_LENGTH);
     }
@@ -97,5 +103,9 @@ public class AnalysisJob {
 
     public Instant getUpdatedAt() {
         return updatedAt;
+    }
+
+    public FailureCode getFailureCode() {
+        return failureCode;
     }
 }

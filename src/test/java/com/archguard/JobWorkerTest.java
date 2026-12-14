@@ -1,6 +1,7 @@
 package com.archguard;
 
 import com.archguard.models.AnalysisJob;
+import com.archguard.models.FailureCode;
 import com.archguard.models.JobStatus;
 import com.archguard.models.Violation;
 import com.archguard.repositories.AnalysisJobRepository;
@@ -109,6 +110,7 @@ class JobWorkerTest {
         worker.processJob(jobId.toString());
 
         assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+        assertThat(job.getFailureCode()).isEqualTo(FailureCode.SIDECAR_UNAVAILABLE);
         verify(gitService).deleteQuietly(repoDir);
     }
 
@@ -119,7 +121,8 @@ class JobWorkerTest {
         worker.processJob(jobId.toString());
 
         assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
-        assertThat(job.getErrorMessage()).isEqualTo("network down");
+        assertThat(job.getFailureCode()).isEqualTo(FailureCode.INTERNAL_ERROR);
+        assertThat(job.getErrorMessage()).isEqualTo("Internal error while processing the job.");
         verify(gitService).deleteQuietly(repoDir);
         verify(violationRepository, never()).save(any());
     }
@@ -167,5 +170,42 @@ class JobWorkerTest {
                 .toList();
 
         assertThat(found).containsExactly("app/main.py", "setup.py");
+    }
+
+    @Test
+    void keepsTheFailureCodeAndMessageFromTheCloneStep() throws Exception {
+        doThrow(new JobFailedException(
+                        FailureCode.REPOSITORY_NOT_FOUND, "Repository x does not exist or is not public."))
+                .when(gitService)
+                .cloneRepository(any(), eq(repoDir));
+
+        worker.processJob(jobId.toString());
+
+        assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+        assertThat(job.getFailureCode()).isEqualTo(FailureCode.REPOSITORY_NOT_FOUND);
+        assertThat(job.getErrorMessage()).isEqualTo("Repository x does not exist or is not public.");
+        verify(gitService).deleteQuietly(repoDir);
+    }
+
+    @Test
+    void rejectedRepositoryUrlFailsWithRepositoryNotFound() throws Exception {
+        doThrow(new RepositoryUrlValidator.InvalidRepositoryUrlException("Only GitHub URLs are supported."))
+                .when(gitService)
+                .cloneRepository(any(), eq(repoDir));
+
+        worker.processJob(jobId.toString());
+
+        assertThat(job.getFailureCode()).isEqualTo(FailureCode.REPOSITORY_NOT_FOUND);
+    }
+
+    @Test
+    void aRetriedJobClearsTheOldFailureCode() throws Exception {
+        job.markFailed(FailureCode.CLONE_FAILED, "earlier attempt");
+
+        worker.processJob(jobId.toString());
+
+        assertThat(job.getStatus()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(job.getFailureCode()).isNull();
+        assertThat(job.getErrorMessage()).isNull();
     }
 }

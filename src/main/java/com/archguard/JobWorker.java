@@ -1,6 +1,7 @@
 package com.archguard;
 
 import com.archguard.models.AnalysisJob;
+import com.archguard.models.FailureCode;
 import com.archguard.models.Violation;
 import com.archguard.repositories.AnalysisJobRepository;
 import com.archguard.repositories.ViolationRepository;
@@ -106,17 +107,29 @@ public class JobWorker {
             jobRepository.save(job);
             log.info("[WORKER] Job ID: {} completed successfully.", jobId);
 
+        } catch (JobFailedException e) {
+            fail(job, e.getFailureCode(), e.getMessage());
+        } catch (RepositoryUrlValidator.InvalidRepositoryUrlException e) {
+            fail(job, FailureCode.REPOSITORY_NOT_FOUND, e.getMessage());
+        } catch (SidecarExecutor.SidecarUnavailableException e) {
+            fail(job, FailureCode.SIDECAR_UNAVAILABLE, e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            fail(job, FailureCode.INTERNAL_ERROR, "The worker was interrupted while processing the job.");
         } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            log.error("[WORKER] Job {} failed: {}", jobId, e.getMessage());
-            job.markFailed(e.getMessage());
-            jobRepository.save(job);
+            // Unexpected: keep the stack trace in the log, but never show raw details to clients
+            log.error("[WORKER] Job {} failed unexpectedly", jobId, e);
+            fail(job, FailureCode.INTERNAL_ERROR, "Internal error while processing the job.");
         } finally {
             // Always remove the clone, whether the job succeeded or not
             gitService.deleteQuietly(repoDir);
         }
+    }
+
+    private void fail(AnalysisJob job, FailureCode code, String message) {
+        log.error("[WORKER] Job {} failed with {}: {}", job.getId(), code, message);
+        job.markFailed(code, message);
+        jobRepository.save(job);
     }
 
     record AnalysisSummary(int filesAnalyzed, int filesSkipped) {}

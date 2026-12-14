@@ -1,6 +1,7 @@
 package com.archguard.api;
 
 import com.archguard.models.AnalysisJob;
+import com.archguard.models.FailureCode;
 import com.archguard.models.JobStatus;
 
 import java.time.Instant;
@@ -11,6 +12,7 @@ public record JobResponse(
         String repositoryUrl,
         JobStatus status,
         String errorMessage,
+        FailureCode failureCode,
         Integer filesAnalyzed,
         Integer filesSkipped,
         long violationCount,
@@ -23,6 +25,7 @@ public record JobResponse(
                 job.getRepositoryUrl(),
                 job.getStatus(),
                 job.getErrorMessage(),
+                job.getFailureCode(),
                 job.getFilesAnalyzed(),
                 job.getFilesSkipped(),
                 violationCount,

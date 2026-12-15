@@ -82,7 +82,13 @@ class SidecarExecutorTest {
 
     @Test
     void killsTheSidecarWhenItExceedsTheTimeout() throws Exception {
-        Path slowScript = write("slow.py", "import time\ntime.sleep(30)\n");
+        Path slowScript = write("slow.py", """
+                import subprocess
+                import sys
+                import time
+                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                time.sleep(30)
+                """);
         SidecarExecutor slow = new SidecarExecutor("", slowScript.toString(), 1);
 
         assertThatThrownBy(() -> slow.parsePythonFile(write("a.py", "")))

@@ -14,11 +14,18 @@ import org.mockito.ArgumentCaptor;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -36,8 +43,14 @@ class JobWorkerTest {
     private final ViolationRepository violationRepository = mock(ViolationRepository.class);
     private final SidecarExecutor executor = mock(SidecarExecutor.class);
     private final GitService gitService = mock(GitService.class);
-    private final JobWorker worker =
-            new JobWorker(jobRepository, violationRepository, executor, new RuleEngine(), gitService);
+    private final GitHubRepositorySizeProbe sizeProbe = mock(GitHubRepositorySizeProbe.class);
+    private final Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
+    private final JobWorker worker = workerWith(AnalysisLimits.DEFAULTS);
+
+    private JobWorker workerWith(AnalysisLimits limits) {
+        return new JobWorker(
+                jobRepository, violationRepository, executor, new RuleEngine(), gitService, sizeProbe, limits, clock);
+    }
 
     private final UUID jobId = UUID.randomUUID();
     private final AnalysisJob job = new AnalysisJob("https://github.com/owner/repo.git");
@@ -165,7 +178,7 @@ class JobWorkerTest {
         writeFile("node_modules/pkg/y.py");
         writeFile("app/__pycache__/main.py");
 
-        List<String> found = JobWorker.findPythonFiles(repoDir).stream()
+        List<String> found = JobWorker.findPythonFiles(repoDir, AnalysisLimits.DEFAULTS).pythonFiles().stream()
                 .map(p -> JobWorker.relativize(repoDir, p))
                 .toList();
 
@@ -207,5 +220,98 @@ class JobWorkerTest {
         assertThat(job.getStatus()).isEqualTo(JobStatus.COMPLETED);
         assertThat(job.getFailureCode()).isNull();
         assertThat(job.getErrorMessage()).isNull();
+    }
+
+    private List<String> found(AnalysisLimits limits) throws Exception {
+        return JobWorker.findPythonFiles(repoDir, limits).pythonFiles().stream()
+                .map(p -> JobWorker.relativize(repoDir, p))
+                .toList();
+    }
+
+    @Test
+    void findPythonFilesSkipsOversizedFilesAndCountsThem() throws Exception {
+        writeFile("small.py");
+        Files.write(repoDir.resolve("big.py"), new byte[2048]); // 2 KB
+        AnalysisLimits oneKbFiles = new AnalysisLimits(500, 5000, 1, Duration.ofMinutes(15));
+
+        JobWorker.DiscoveredFiles discovered = JobWorker.findPythonFiles(repoDir, oneKbFiles);
+
+        assertThat(found(oneKbFiles)).containsExactly("small.py");
+        assertThat(discovered.oversizedFiles()).isEqualTo(1);
+    }
+
+    @Test
+    void findPythonFilesFailsWhenThereAreTooManyPythonFiles() throws Exception {
+        writeFile("a.py");
+        writeFile("b.py");
+        writeFile("c.py");
+        AnalysisLimits twoFiles = new AnalysisLimits(500, 2, 1024, Duration.ofMinutes(15));
+
+        assertThatThrownBy(() -> JobWorker.findPythonFiles(repoDir, twoFiles))
+                .isInstanceOf(JobFailedException.class)
+                .extracting(e -> ((JobFailedException) e).getFailureCode())
+                .isEqualTo(FailureCode.LIMIT_EXCEEDED);
+    }
+
+    @Test
+    void findPythonFilesFailsWhenTheRepositoryIsTooBigOnDisk() throws Exception {
+        Files.write(repoDir.resolve("data.bin"), new byte[2 * 1024 * 1024]); // 2 MB, not even Python
+        AnalysisLimits oneMbRepo = new AnalysisLimits(1, 5000, 1024, Duration.ofMinutes(15));
+
+        assertThatThrownBy(() -> JobWorker.findPythonFiles(repoDir, oneMbRepo))
+                .isInstanceOf(JobFailedException.class)
+                .hasMessageContaining("1 MB");
+    }
+
+    @Test
+    void findPythonFilesNeverReturnsSymbolicLinks() throws Exception {
+        Path real = writeFile("real.py");
+        Path outside = Files.writeString(tmp.resolve("outside.py"), "");
+        try {
+            Files.createSymbolicLink(repoDir.resolve("link_to_real.py"), real);
+            Files.createSymbolicLink(repoDir.resolve("link_outside.py"), outside);
+            Files.createSymbolicLink(repoDir.resolve("linked_dir"), tmp);
+        } catch (UnsupportedOperationException | IOException | SecurityException e) {
+            assumeTrue(false, "This JVM cannot create symbolic links (e.g. Windows without developer mode)");
+        }
+
+        assertThat(found(AnalysisLimits.DEFAULTS)).containsExactly("real.py");
+    }
+
+    @Test
+    void failsBeforeCloningWhenGitHubReportsTheRepositoryAsTooLarge() throws Exception {
+        when(sizeProbe.sizeKilobytes(any())).thenReturn(OptionalLong.of(600 * 1024)); // 600 MB
+
+        worker.processJob(jobId.toString());
+
+        assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+        assertThat(job.getFailureCode()).isEqualTo(FailureCode.LIMIT_EXCEEDED);
+        verify(gitService, never()).cloneRepository(any(), any());
+    }
+
+    @Test
+    void failsWhenTheJobRunsPastItsDeadline() throws Exception {
+        writeFile("app/main.py");
+        AnalysisLimits noTime = new AnalysisLimits(500, 5000, 1024, Duration.ZERO);
+
+        workerWith(noTime).processJob(jobId.toString());
+
+        assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+        assertThat(job.getFailureCode()).isEqualTo(FailureCode.LIMIT_EXCEEDED);
+        verify(executor, never()).parsePythonFile(any());
+        verify(gitService).deleteQuietly(repoDir);
+    }
+
+    @Test
+    void oversizedFilesAreCountedAsSkippedAndTheJobCompletes() throws Exception {
+        Path small = writeFile("views/small.py");
+        Files.write(repoDir.resolve("views/big.py"), new byte[2048]);
+        when(executor.parsePythonFile(small.toAbsolutePath())).thenReturn(facts());
+
+        workerWith(new AnalysisLimits(500, 5000, 1, Duration.ofMinutes(15))).processJob(jobId.toString());
+
+        assertThat(job.getStatus()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(job.getFilesAnalyzed()).isEqualTo(1);
+        assertThat(job.getFilesSkipped()).isEqualTo(1);
     }
 }

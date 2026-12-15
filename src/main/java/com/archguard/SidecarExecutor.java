@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -84,8 +85,7 @@ public class SidecarExecutor {
             }
 
             if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                process.destroyForcibly();
-                process.waitFor(5, TimeUnit.SECONDS);
+                terminateProcessTree(process);
                 throw new SidecarException("Sidecar timed out after " + timeout.toSeconds() + "s on " + targetFile);
             }
 
@@ -110,6 +110,13 @@ public class SidecarExecutor {
             Files.deleteIfExists(stdoutFile.toPath());
             Files.deleteIfExists(stderrFile.toPath());
         }
+    }
+
+    private static void terminateProcessTree(Process process) throws InterruptedException {
+        List<ProcessHandle> descendants = process.descendants().toList();
+        descendants.forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
+        process.waitFor(5, TimeUnit.SECONDS);
     }
 
     private static String truncate(String text) {

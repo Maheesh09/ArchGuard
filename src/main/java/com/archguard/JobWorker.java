@@ -17,9 +17,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 
@@ -49,18 +52,27 @@ public class JobWorker {
     private final SidecarExecutor executor;
     private final RuleEngine engine;
     private final GitService gitService;
+    private final GitHubRepositorySizeProbe sizeProbe;
+    private final AnalysisLimits limits;
+    private final Clock clock;
 
     public JobWorker(
             AnalysisJobRepository jobRepository,
             ViolationRepository violationRepository,
             SidecarExecutor executor,
             RuleEngine engine,
-            GitService gitService) {
+            GitService gitService,
+            GitHubRepositorySizeProbe sizeProbe,
+            AnalysisLimits limits,
+            Clock clock) {
         this.jobRepository = jobRepository;
         this.violationRepository = violationRepository;
         this.executor = executor;
         this.engine = engine;
         this.gitService = gitService;
+        this.sizeProbe = sizeProbe;
+        this.limits = limits;
+        this.clock = clock;
     }
 
     /**
@@ -96,12 +108,17 @@ public class JobWorker {
             log.info("[WORKER] Removed {} violations from a previous run of job {}.", removed, jobId);
         }
 
+        // The whole job, clone included, must finish within max-job-duration
+        Instant deadline = clock.instant().plus(limits.maxJobDuration());
+
         Path repoDir = null;
         try {
+            checkReportedRepositorySize(job.getRepositoryUrl());
+
             repoDir = gitService.workspaceFor(jobId.toString());
             gitService.cloneRepository(job.getRepositoryUrl(), repoDir);
 
-            AnalysisSummary summary = analyse(jobId, repoDir);
+            AnalysisSummary summary = analyse(jobId, repoDir, deadline);
 
             job.markCompleted(summary.filesAnalyzed(), summary.filesSkipped());
             jobRepository.save(job);
@@ -132,16 +149,49 @@ public class JobWorker {
         jobRepository.save(job);
     }
 
+    /** Fails fast, before cloning, when GitHub already reports the repository as too large. */
+    private void checkReportedRepositorySize(String repositoryUrl) throws JobFailedException {
+        OptionalLong sizeKb = sizeProbe.sizeKilobytes(repositoryUrl);
+        if (sizeKb.isPresent() && sizeKb.getAsLong() * 1024 > limits.maxRepositoryBytes()) {
+            throw new JobFailedException(
+                    FailureCode.LIMIT_EXCEEDED,
+                    "Repository is " + sizeKb.getAsLong() / 1024 + " MB according to GitHub; the limit is "
+                            + limits.maxRepositoryMegabytes() + " MB.");
+        }
+    }
+
     record AnalysisSummary(int filesAnalyzed, int filesSkipped) {}
 
-    private AnalysisSummary analyse(UUID jobId, Path repoDir) throws IOException, InterruptedException {
-        List<Path> pythonFiles = findPythonFiles(repoDir);
-        log.info("[WORKER] Found {} Python files to analyze.", pythonFiles.size());
+    private AnalysisSummary analyse(UUID jobId, Path repoDir, Instant deadline)
+            throws IOException, InterruptedException, JobFailedException {
+        DiscoveredFiles discovered = findPythonFiles(repoDir, limits);
+        List<Path> pythonFiles = discovered.pythonFiles();
+        log.info(
+                "[WORKER] Found {} Python files to analyze ({} skipped as too large).",
+                pythonFiles.size(),
+                discovered.oversizedFiles());
 
-        int skipped = 0;
+        // Symlinks are already excluded; this also guards against anything that resolves outside the clone
+        Path realRepoDir = repoDir.toRealPath();
+
+        int skipped = discovered.oversizedFiles();
+        int analysed = 0;
         for (Path pyFile : pythonFiles) {
+            if (!clock.instant().isBefore(deadline)) {
+                throw new JobFailedException(
+                        FailureCode.LIMIT_EXCEEDED,
+                        "Analysis took longer than the limit of "
+                                + limits.maxJobDuration().toMinutes() + " minutes.");
+            }
+
             // Rules match on the path inside the repo, never on the temp clone location
             String relativePath = relativize(repoDir, pyFile);
+
+            if (!pyFile.toRealPath().startsWith(realRepoDir)) {
+                skipped++;
+                log.warn("[WORKER] Skipping {}: it resolves outside the repository.", relativePath);
+                continue;
+            }
 
             // One unparseable file is skipped; it must not fail the whole job.
             // SidecarUnavailableException (no Python, no script) is not caught here and fails the job.
@@ -158,6 +208,7 @@ public class JobWorker {
                 log.warn("[WORKER] Skipping {}: {}", relativePath, facts.error());
                 continue;
             }
+            analysed++;
 
             for (RuleEngine.ViolationResult v : engine.evaluateViewBoundary(relativePath, facts.imports())) {
                 violationRepository.save(new Violation(jobId, v.filePath(), v.ruleBroken(), v.lineNumber()));
@@ -170,17 +221,26 @@ public class JobWorker {
         }
 
         if (skipped > 0) {
-            log.warn(
-                    "[WORKER] {} of {} Python files could not be parsed and were skipped.",
-                    skipped,
-                    pythonFiles.size());
+            log.warn("[WORKER] {} of {} Python files were skipped.", skipped, analysed + skipped);
         }
-        return new AnalysisSummary(pythonFiles.size() - skipped, skipped);
+        return new AnalysisSummary(analysed, skipped);
     }
 
-    /** All .py files under the repo, skipping VCS metadata, virtualenvs and caches. */
-    static List<Path> findPythonFiles(Path repoDir) throws IOException {
+    /** Python files to analyse, plus how many were left out because they are too large. */
+    record DiscoveredFiles(List<Path> pythonFiles, int oversizedFiles) {}
+
+    /**
+     * All .py files under the repo, skipping VCS metadata, virtualenvs and caches. Symbolic links
+     * are never returned: walkFileTree does not follow them and a link is not a regular file.
+     *
+     * @throws JobFailedException with LIMIT_EXCEEDED when the repository is too big on disk or has
+     *     too many Python files
+     */
+    static DiscoveredFiles findPythonFiles(Path repoDir, AnalysisLimits limits) throws IOException, JobFailedException {
         List<Path> files = new ArrayList<>();
+        int[] oversized = {0};
+        long[] totalBytes = {0};
+        String[] limitExceeded = {null};
         Files.walkFileTree(repoDir, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
@@ -193,14 +253,41 @@ public class JobWorker {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                if (attrs.isRegularFile() && file.getFileName().toString().endsWith(".py")) {
-                    files.add(file);
+                if (!attrs.isRegularFile()) {
+                    return FileVisitResult.CONTINUE; // symbolic links, devices, ...
+                }
+                totalBytes[0] += attrs.size();
+                if (totalBytes[0] > limits.maxRepositoryBytes()) {
+                    limitExceeded[0] = "Repository is larger than the limit of " + limits.maxRepositoryMegabytes()
+                            + " MB on disk.";
+                    return FileVisitResult.TERMINATE;
+                }
+                if (!file.getFileName().toString().endsWith(".py")) {
+                    return FileVisitResult.CONTINUE;
+                }
+                if (attrs.size() > limits.maxFileBytes()) {
+                    oversized[0]++;
+                    log.warn(
+                            "[WORKER] Skipping {}: {} KB is larger than the limit of {} KB.",
+                            relativize(repoDir, file),
+                            attrs.size() / 1024,
+                            limits.maxFileKilobytes());
+                    return FileVisitResult.CONTINUE;
+                }
+                files.add(file);
+                if (files.size() > limits.maxPythonFiles()) {
+                    limitExceeded[0] = "Repository has more than " + limits.maxPythonFiles() + " Python files.";
+                    return FileVisitResult.TERMINATE;
                 }
                 return FileVisitResult.CONTINUE;
             }
         });
+        // A FileVisitor may only throw IOException, so the limit is reported after the walk stops
+        if (limitExceeded[0] != null) {
+            throw new JobFailedException(FailureCode.LIMIT_EXCEEDED, limitExceeded[0]);
+        }
         files.sort(null);
-        return files;
+        return new DiscoveredFiles(files, oversized[0]);
     }
 
     /** Repo-relative path with '/' separators, e.g. "app/views/profile.py". */
